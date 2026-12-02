@@ -305,6 +305,17 @@ export async function getCases(): Promise<ParityCase[]> {
     `select visit_id from session_replay where website_id = {{websiteId::uuid}} order by created_at, visit_id limit 1`,
     { websiteId: WEBSITE_ID },
   )) as { visit_id: string }[];
+  const replayVisitIds = (
+    (await prisma.rawQuery(
+      `select visit_id from session_replay where website_id = {{websiteId::uuid}} order by created_at, visit_id limit 20`,
+      { websiteId: WEBSITE_ID },
+    )) as { visit_id: string }[]
+  ).map(r => r.visit_id);
+  // a session linked to exactly one identity
+  const [linkedSession] = (await prisma.rawQuery(
+    `select session_id, min(distinct_id) as distinct_id from session_link where website_id = {{websiteId::uuid}} group by session_id having count(distinct distinct_id) = 1 order by session_id limit 1`,
+    { websiteId: WEBSITE_ID },
+  )) as { session_id: string; distinct_id: string }[];
 
   add('getWebsiteSession', () => sql.getWebsiteSession(WEBSITE_ID, sessionId));
   add('getSessionData', () => sql.getSessionData(WEBSITE_ID, sessionId));
@@ -312,6 +323,17 @@ export async function getCases(): Promise<ParityCase[]> {
   add('getLinkedDistinctIds', () => sql.getLinkedDistinctIds(WEBSITE_ID, sessionId));
   // includes a realtime session, created relative to now
   add('getLinkedSessionIds', () => sql.getLinkedSessionIds(WEBSITE_ID, 'user-1'), true);
+  // Claims that leave the data as it is: one by the session's own identity, one refused.
+  for (const distinctId of [linkedSession.distinct_id, 'parity-other-identity']) {
+    add(`tryClaimAnonymousSession/${distinctId}`, () =>
+      sql.tryClaimAnonymousSession({
+        websiteId: WEBSITE_ID,
+        sessionId: linkedSession.session_id,
+        distinctId,
+        createdAt: startDate,
+      }),
+    );
+  }
   add('getEventDataById', () => sql.getEventDataById(WEBSITE_ID, firstEvent.website_event_id));
 
   // Event data
@@ -514,6 +536,7 @@ export async function getCases(): Promise<ParityCase[]> {
     sql.getSessionReplays(WEBSITE_ID, base({ pageSize: 100, search: 'CHROME' }) as any),
   );
   add('getReplayChunks', () => sql.getReplayChunks(WEBSITE_ID, firstReplay.visit_id));
+  add('getReplayDistinctIds', () => sql.getReplayDistinctIds(WEBSITE_ID, replayVisitIds));
 
   for (const mode of ['click', 'scroll'] as const) {
     add(`getHeatmap/${mode}`, () =>

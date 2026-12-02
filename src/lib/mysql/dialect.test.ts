@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'vitest';
-import { bindMySQLParams, getBooleanAliases, toMySQL, toMySQLDateFormat } from './dialect';
+import {
+  bindMySQLParams,
+  getBooleanAliases,
+  getIntAliases,
+  toMySQL,
+  toMySQLDateFormat,
+} from './dialect';
 
 const squash = (sql: string) => sql.replace(/\s+/g, ' ').trim();
 const mysql = (sql: string) => squash(toMySQL(sql));
@@ -95,6 +101,36 @@ describe('toMySQL', () => {
     ).toBe('insert into t (a, b) values ($1, $2) on duplicate key update b = values(b)');
   });
 
+  test('replaces session advisory locks with a session row lock', () => {
+    expect(
+      mysql(
+        `select pg_advisory_xact_lock(('x' || substr(replace($1, '-', ''), 1, 16))::bit(64)::bigint)`,
+      ),
+    ).toBe('select session_id from session where session_id = $1 for update');
+    expect(() => toMySQL('select pg_advisory_xact_lock(42)')).toThrow(/session id/);
+  });
+
+  test('builds whole-row JSON from CTE columns', () => {
+    const ctes =
+      'with a as (select x as "name", count(*) value from t group by 1), ' +
+      'b as (with r as (select y as "name", 1 as "value" from u) select * from r where name != \'\'), ' +
+      'total as (select count(*) as "pageviews" from t) ';
+
+    expect(
+      mysql(
+        `${ctes}select json_build_object('a', coalesce((select json_agg(d order by d.value desc) from a d), '[]'::json), ` +
+          `'b', (select json_agg(d) from b d), 'total', (select row_to_json(t) from total t)) as result`,
+      ),
+    ).toBe(
+      squash(
+        `${ctes}select json_object('a', coalesce((select json_arrayagg(json_object('name', d.name, 'value', d.value)) ` +
+          `from (select * from a d order by d.value desc limit 18446744073709551615) d), cast('[]' as json)), ` +
+          `'b', (select json_arrayagg(json_object('name', d.name, 'value', d.value)) from b d), ` +
+          `'total', (select json_object('pageviews', t.pageviews) from total t)) as result`,
+      ),
+    );
+  });
+
   test('rewrites statements MySQL structures differently', () => {
     expect(mysql('delete from a using b where a.id = b.id')).toBe(
       'delete a from a, b where a.id = b.id',
@@ -151,6 +187,16 @@ describe('bindMySQLParams', () => {
     expect(bindMySQLParams('a NOT IN ($1)', [[]]).query).toBe(
       'a NOT IN (select null from dual where false)',
     );
+  });
+});
+
+describe('getIntAliases', () => {
+  test('finds columns cast to int', () => {
+    expect(
+      getIntAliases(
+        'select count(*)::int as count, x::integer as "n", cast(y as int) as z, w::bigint as b',
+      ),
+    ).toEqual(new Set(['count', 'n', 'z']));
   });
 });
 
