@@ -58,3 +58,9 @@ yarn-error.log*
 # api integration test runtime state
 /tests/api/.runtime
 /tests/mysql/parity/.results
+
+# local PR review worktrees
+/.review-pr-*/
+
+# internal notes
+/soc2.md
