@@ -5,6 +5,7 @@ import {
   getBooleanAliases,
   getIntAliases,
   MYSQL_SESSION_SQL,
+  splitReturning,
   toMySQL,
 } from './dialect';
 
@@ -86,6 +87,25 @@ function normalizeRow(row: unknown, booleans: Set<string>, ints: Set<string>) {
 
 const RAW_OPERATIONS = ['$queryRawUnsafe', '$executeRawUnsafe'];
 
+/**
+ * Prisma's JSON filters take the path as an array on PostgreSQL and as a JSON path
+ * string on MySQL: { path: ['a', 'b'], equals } -> { path: '$.a.b', equals }.
+ */
+export function toMySQLJsonPaths(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(toMySQLJsonPaths);
+
+  if (!value || Object.getPrototypeOf(value) !== Object.prototype) return value;
+
+  return Object.fromEntries(
+    Object.entries(value).map(([key, v]) => [
+      key,
+      key === 'path' && Array.isArray(v) && v.every(p => typeof p === 'string')
+        ? `$${v.map(p => (/^\d+$/.test(p) ? `[${p}]` : `.${p}`)).join('')}`
+        : toMySQLJsonPaths(v),
+    ]),
+  );
+}
+
 interface ExtendableClient {
   $extends: (extension: any) => unknown;
 }
@@ -105,18 +125,28 @@ export function withMySQLDialect<T extends ExtendableClient>(client: T): T {
     query: {
       async $allOperations({ operation, args, query }) {
         if (!RAW_OPERATIONS.includes(operation)) {
-          return query(args);
+          const where = (args as { where?: unknown })?.where;
+
+          return query(where ? { ...args, where: toMySQLJsonPaths(where) } : args);
         }
 
         const [sql, ...values] = args as [string, ...unknown[]];
-        const translated = toMySQL(sql);
-        const { query: mysqlSql, params } = bindMySQLParams(translated, values);
+        const run = (pgSql: string) => {
+          const { query: mysqlSql, params } = bindMySQLParams(toMySQL(pgSql), values);
 
-        if (process.env.LOG_QUERY) {
-          log('MYSQL QUERY:\n', mysqlSql);
-        }
+          if (process.env.LOG_QUERY) {
+            log('MYSQL QUERY:\n', mysqlSql);
+          }
 
-        const result = await query([mysqlSql, ...params]);
+          return query([mysqlSql, ...params]);
+        };
+
+        // No RETURNING in MySQL: upsert, then read the returned columns back by key.
+        // Another write to the same row in between can show through.
+        const returning = splitReturning(sql);
+        const result = returning
+          ? await run(returning.sql).then(() => run(returning.select))
+          : await run(sql);
 
         if (!Array.isArray(result)) return result;
 

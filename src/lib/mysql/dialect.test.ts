@@ -3,6 +3,7 @@ import {
   bindMySQLParams,
   getBooleanAliases,
   getIntAliases,
+  splitReturning,
   toMySQL,
   toMySQLDateFormat,
 } from './dialect';
@@ -99,6 +100,43 @@ describe('toMySQL', () => {
     expect(
       mysql('insert into t (a, b) values ($1, $2) on conflict (a) do update set b = excluded.b'),
     ).toBe('insert into t (a, b) values ($1, $2) on duplicate key update b = values(b)');
+  });
+
+  test('orders upsert assignments so each reads the old row', () => {
+    expect(
+      mysql(
+        'insert into t (k, b, n) values ($1, $2, 1) on conflict (k) do update set ' +
+          'b = excluded.b, n = case when t.b = excluded.b then t.n + 1 else 1 end',
+      ),
+    ).toBe(
+      'insert into t (k, b, n) values ($1, $2, 1) on duplicate key update ' +
+        'n = case when t.b = values(b) then t.n + 1 else 1 end, b = values(b)',
+    );
+  });
+
+  test('splits RETURNING off an upsert into a select by the conflict key', () => {
+    expect(
+      splitReturning(
+        'insert into t (k, b, n) values ($1::uuid, $2, 1) on conflict (k) do update set n = t.n + 1 returning n',
+      ),
+    ).toEqual({
+      sql: 'insert into t (k, b, n) values ($1::uuid, $2, 1) on conflict (k) do update set n = t.n + 1 ',
+      select: 'select n from t where k = $1::uuid',
+    });
+    expect(splitReturning('insert into t (a) values ($1)')).toBeNull();
+  });
+
+  test('matches against comma-separated lists', () => {
+    expect(mysql("where issue_id::text = any(string_to_array($1, ','))")).toBe(
+      'where find_in_set(cast(issue_id as char), $1)',
+    );
+    expect(mysql("where a != all(string_to_array($2, ','))")).toBe('where not find_in_set(a, $2)');
+  });
+
+  test('quotes columns that MySQL reserves', () => {
+    expect(mysql(`select release as "release", e.release from t where release = 'release'`)).toBe(
+      `select \`release\` as "release", e.release from t where \`release\` = 'release'`,
+    );
   });
 
   test('replaces session advisory locks with a session row lock', () => {

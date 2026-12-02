@@ -808,6 +808,9 @@ function rewritePercentileCont(sql: string) {
 }
 
 // insert ... on conflict (...) do nothing / do update set a = excluded.a
+// PostgreSQL evaluates every SET expression against the old row; MySQL applies the
+// assignments left to right, so later ones see earlier updates. Assignments that read
+// another assigned column are moved ahead of it.
 function rewriteOnConflict(sql: string) {
   const doNothing = /\bon\s+conflict\s*(\([^)]*\))?\s*do\s+nothing/i;
 
@@ -817,9 +820,63 @@ function rewriteOnConflict(sql: string) {
 
   return sql.replace(
     /\bon\s+conflict\s*(\([^)]*\))?\s*do\s+update\s+set\b([\s\S]*)$/i,
-    (_, _cols, assignments) =>
-      `on duplicate key update${assignments.replace(/\bexcluded\.(\w+)/gi, 'values($1)')}`,
+    (_, _cols, assignments: string) => {
+      const parts = splitTopLevel(assignments, ',').map(part => {
+        const [column, ...rest] = splitTopLevel(part, '=');
+        return { column: column.trim(), expr: rest.join('=') };
+      });
+      // reads the old value of `column`, e.g. `t.count + 1` (excluded.count is the new row)
+      const reads = (expr: string, column: string) =>
+        new RegExp(`(^|[^\\w.]|\\b\\w+\\.)${column}\\b(?!\\s*\\()`, 'i').test(
+          expr.replace(/\bexcluded\.\w+/gi, ''),
+        );
+      const ordered: typeof parts = [];
+
+      while (parts.length) {
+        const next = parts.findIndex(
+          p => !parts.some(other => other !== p && reads(other.expr, p.column)),
+        );
+
+        if (next < 0)
+          throw new Error('MySQL dialect: cannot order the assignments of this upsert.');
+
+        ordered.push(...parts.splice(next, 1));
+      }
+
+      return `on duplicate key update ${ordered
+        .map(
+          ({ column, expr }) =>
+            `${column} = ${expr.trim().replace(/\bexcluded\.(\w+)/gi, 'values($1)')}`,
+        )
+        .join(', ')}`;
+    },
   );
+}
+
+/**
+ * MySQL has no RETURNING. For `insert ... on conflict (keys) do update ... returning
+ * cols`, returns the statement without RETURNING and a PostgreSQL select that reads
+ * the returned columns back by the conflict keys. Returns null for other statements.
+ */
+export function splitReturning(sql: string) {
+  const insert = sql.match(
+    /^\s*insert\s+into\s+(\w+)\s*\(([^)]*)\)\s*values\s*\(([\s\S]*?)\)\s*on\s+conflict\s*\(([^)]*)\)\s*do\s+update\b[\s\S]*?\breturning\s+([\s\S]+?)\s*;?\s*$/i,
+  );
+
+  if (!insert) return null;
+
+  const [, table, columnList, valueList, keyList, returning] = insert;
+  const columns = columnList.split(',').map(c => c.trim());
+  const values = splitTopLevel(valueList, ',').map(v => v.trim());
+  const where = keyList
+    .split(',')
+    .map(key => `${key.trim()} = ${values[columns.indexOf(key.trim())]}`)
+    .join(' and ');
+
+  return {
+    sql: sql.slice(0, sql.search(/\breturning\s+[\s\S]+$/i)),
+    select: `select ${returning} from ${table} where ${where}`,
+  };
 }
 
 // select pg_advisory_xact_lock(<key from $N>) -> lock the session row
@@ -935,11 +992,44 @@ function rewriteRowJson(sql: string) {
   return sql.replace(/\bjson_build_object\s*\(/gi, 'json_object(');
 }
 
+// x = any(string_to_array($1, ',')) -> find_in_set(x, $1); x != all(...) -> not find_in_set(...)
+function rewriteStringToArray(sql: string) {
+  return rewrite(
+    sql,
+    /\s*(=|!=|<>)\s*(any|all)\s*\(\s*string_to_array\s*\(\s*(\$\d+)\s*,\s*','\s*\)\s*\)/i,
+    (s, m) => {
+      const negate = m[1] !== '=';
+
+      if (negate !== (m[2].toLowerCase() === 'all')) return null;
+
+      const start = operandStart(s, m.index);
+
+      return [
+        start,
+        m.index + m[0].length,
+        `${negate ? 'not ' : ''}find_in_set(${s.slice(start, m.index).trim()}, ${m[3]})`,
+      ];
+    },
+  );
+}
+
+// Column names that are reserved words in MySQL but not in PostgreSQL.
+const RESERVED_COLUMNS = ['release'];
+
+// release -> `release`
+function quoteReservedColumns(sql: string) {
+  const pattern = new RegExp(`(?<![\\w.\`"])(${RESERVED_COLUMNS.join('|')})(?![\\w\`"(])`, 'i');
+
+  return rewrite(sql, pattern, (_s, m) => [m.index, m.index + m[0].length, `\`${m[1]}\``]);
+}
+
 const RULES: ((sql: string) => string)[] = [
   rewriteAdvisoryLock,
+  quoteReservedColumns,
   rewriteRowJson,
   rewriteAnyAll,
   rewritePostfixCasts,
+  rewriteStringToArray,
   rewriteCastTypes,
   rewriteAtTimeZone,
   rewriteExtract,
