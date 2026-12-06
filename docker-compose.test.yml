@@ -37,6 +37,10 @@ x-umami-env: &umami-env
   TWO_FACTOR_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
   # Playwright/curl user agents are classified as bots; without this /api/send silently drops events.
   DISABLE_BOT_CHECK: "1"
+  # The seed backdates traffic up to 6 days. With the default monthly salt rotation, a run in
+  # the first days of a month splits each persona into two sessions (one per month), which
+  # breaks the exact session counts the specs assert. A fixed salt keeps session ids stable.
+  SALT_ROTATION: umami-api-test-fixed-salt
   DISABLE_TELEMETRY: "1"
   DISABLE_UPDATES: "1"
   MCP_ENABLED: "1"
