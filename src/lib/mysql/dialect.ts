@@ -777,11 +777,12 @@ function rewriteJsonTableColumns(sql: string) {
 }
 
 // percentile_cont(p) within group (order by x) -> interpolated value from a sorted
-// group_concat() of x. Requires a large group_concat_max_len (see MYSQL_SESSION_SQL).
+// group_concat() of x; percentile_disc(p) -> the first value at or past p.
+// Requires a large group_concat_max_len (see MYSQL_SESSION_SQL).
 function rewritePercentileCont(sql: string) {
   return rewrite(
     sql,
-    /\bpercentile_cont\s*\(\s*([\d.]+)\s*\)\s*within\s+group\s*\(\s*order\s+by\s+/i,
+    /\bpercentile_(cont|disc)\s*\(\s*([\d.]+)\s*\)\s*within\s+group\s*\(\s*order\s+by\s+/i,
     (s, m) => {
       const open = s.indexOf('(', s.toLowerCase().indexOf('within', m.index));
       const close = matchForward(s, open);
@@ -789,12 +790,21 @@ function rewritePercentileCont(sql: string) {
         .slice(m.index + m[0].length, close)
         .trim()
         .replace(/\s+asc$/i, '');
-      const p = m[1];
+      const p = m[2];
       const n = `count(${x})`;
-      const pos = `${p} * (${n} - 1)`;
       const list = `group_concat(${x} order by ${x} separator ',')`;
       const at = (index: string) =>
         `cast(substring_index(substring_index(${list}, ',', ${index} + 1), ',', -1) as double)`;
+
+      if (m[1].toLowerCase() === 'disc') {
+        return [
+          m.index,
+          close + 1,
+          `(case when ${n} = 0 then null else ${at(`greatest(ceil(${p} * ${n}) - 1, 0)`)} end)`,
+        ];
+      }
+
+      const pos = `${p} * (${n} - 1)`;
       const lo = at(`floor(${pos})`);
       const hi = at(`ceil(${pos})`);
 

@@ -77,6 +77,9 @@ describe('toMySQL', () => {
     expect(mysql('percentile_cont(0.5) within group (order by lcp)')).toContain(
       "group_concat(lcp order by lcp separator ',')",
     );
+    expect(mysql('percentile_disc(0.5) within group (order by x)')).toContain(
+      'greatest(ceil(0.5 * count(x)) - 1, 0)',
+    );
     expect(mysql('array_agg(k order by k asc)')).toBe(
       "cast(concat('[', group_concat(substring(json_array(k), 2, char_length(json_array(k)) - 2) order by k asc separator ','), ']') as json)",
     );

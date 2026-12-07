@@ -38,7 +38,10 @@ function merge(base = {}, ours = {}, theirs = {}, path, conflicts) {
 
     if (same(theirs[key], base[key]) || same(theirs[key], ours[key])) {
       // only the fork changed it (or both made the same change)
-      result = key in theirs ? { ...result, [key]: ours[key] } : insertAfter(result, oursKeys[i - 1], key, ours[key]);
+      result =
+        key in theirs
+          ? { ...result, [key]: ours[key] }
+          : insertAfter(result, oursKeys[i - 1], key, ours[key]);
     } else if (isObject(ours[key]) && isObject(theirs[key])) {
       result[key] = merge(base[key], ours[key], theirs[key], at, conflicts);
     } else {

@@ -71,6 +71,12 @@ async function diff() {
 
   await ensureShadowDatabase();
 
+  // Prisma only selects the MySQL schema when DATABASE_URL is mysql:, and refuses a
+  // shadow database equal to it. The diff never touches DATABASE_URL, so point it at
+  // the shadow server's own `mysql` database.
+  const datasource = new URL(process.env.SHADOW_DATABASE_URL);
+  datasource.pathname = '/mysql';
+
   const output = execFileSync(
     'npx',
     [
@@ -85,7 +91,7 @@ async function diff() {
     ],
     {
       cwd: root,
-      env: { ...process.env, DATABASE_URL: process.env.SHADOW_DATABASE_URL },
+      env: { ...process.env, DATABASE_URL: datasource.toString() },
       encoding: 'utf8',
     },
   );
