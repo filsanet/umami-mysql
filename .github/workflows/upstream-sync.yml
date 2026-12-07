@@ -82,17 +82,29 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "${{ steps.check.outputs.branch }}"
 
-          if ! git merge --no-edit upstream/master; then
-            # The lockfile is regenerated rather than merged by hand.
-            git checkout --theirs pnpm-lock.yaml 2>/dev/null && git add pnpm-lock.yaml || true
-            conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
-            if [ -n "$conflicts" ]; then
-              echo "conflicts=$conflicts" >> "$GITHUB_OUTPUT"
-              echo "::error::Merge conflicts in: $conflicts"
-              exit 1
-            fi
-            git commit --no-edit
+          base=$(git merge-base HEAD upstream/master)
+          git merge --no-commit --no-ff upstream/master || true
+
+          # The lockfile is regenerated rather than merged by hand.
+          git checkout --theirs pnpm-lock.yaml 2>/dev/null && git add pnpm-lock.yaml || true
+
+          # package.json: upstream's file plus this fork's scripts and MySQL adapter,
+          # with the adapter kept at upstream's Prisma version.
+          tmp=$(mktemp -d)
+          git show "$base:package.json" > "$tmp/base.json"
+          git show HEAD:package.json > "$tmp/ours.json"
+          git show upstream/master:package.json > "$tmp/theirs.json"
+          if node scripts/mysql/merge-package-json.js "$tmp/base.json" "$tmp/ours.json" "$tmp/theirs.json" package.json; then
+            git add package.json
           fi
+
+          conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+          if [ -n "$conflicts" ]; then
+            echo "conflicts=$conflicts" >> "$GITHUB_OUTPUT"
+            echo "::error::Merge conflicts in: $conflicts"
+            exit 1
+          fi
+          git commit --no-edit
 
           pnpm install --lockfile-only
           pnpm install --frozen-lockfile

@@ -1,4 +1,4 @@
-import { DATA_TYPE, OPERATORS } from '@/lib/constants';
+import { BREAKDOWN_FIELDS, DATA_TYPE, OPERATORS } from '@/lib/constants';
 import { END, START, WEBSITE_2_ID, WEBSITE_ID } from './dataset';
 
 /**
@@ -120,7 +120,9 @@ const PROPERTY_FILTERS = [
 export async function getCases(): Promise<ParityCase[]> {
   const sql = await import('@/queries/sql');
   const { getAttribution } = await import('@/queries/sql/attribution/getAttribution');
-  const { getGoal } = await import('@/queries/sql/goals/getGoal');
+  const { getGoal, getGoalBreakdown, getGoalChart, getGoalSummary } = await import(
+    '@/queries/sql/goals/getGoal'
+  );
   const { getRevenueChart } = await import('@/queries/sql/revenue/getRevenueChart');
   const { getRevenueMetrics } = await import('@/queries/sql/revenue/getRevenueMetrics');
   const { getRevenueSessions } = await import('@/queries/sql/revenue/getRevenueSessions');
@@ -471,6 +473,34 @@ export async function getCases(): Promise<ParityCase[]> {
       base(),
     ),
   );
+  const funnel = {
+    startDate,
+    endDate,
+    window: 60,
+    steps: [
+      { type: 'path', value: '/' },
+      { type: 'path', value: '/pricing' },
+      { type: 'event', value: 'signup' },
+    ],
+  };
+  for (const strict of [false, true]) {
+    add(`getFunnel/strict-${strict}`, () =>
+      sql.getFunnel(WEBSITE_ID, { ...funnel, strict }, base()),
+    );
+    add(`getFunnelTimes/strict-${strict}`, () =>
+      sql.getFunnelTimes(WEBSITE_ID, { ...funnel, strict }, base()),
+    );
+  }
+  for (const timezone of ['UTC', 'America/New_York']) {
+    add(`getFunnelChart/${timezone}`, () =>
+      sql.getFunnelChart(WEBSITE_ID, { ...funnel, unit: 'day', timezone }, base({ timezone })),
+    );
+  }
+  for (const field of BREAKDOWN_FIELDS) {
+    add(`getFunnelBreakdown/${field}`, () =>
+      sql.getFunnelBreakdown(WEBSITE_ID, { ...funnel, field }, base()),
+    );
+  }
   add(
     'getJourney',
     () => sql.getJourney(WEBSITE_ID, { startDate, endDate, steps: 4 }, base()),
@@ -493,6 +523,23 @@ export async function getCases(): Promise<ParityCase[]> {
     ['event', 'purchase'],
   ]) {
     add(`getGoal/${type}`, () => getGoal(WEBSITE_ID, { startDate, endDate, type, value }, base()));
+    for (const timezone of ['UTC', 'America/New_York']) {
+      add(`getGoalChart/${type}/${timezone}`, () =>
+        getGoalChart(
+          WEBSITE_ID,
+          { startDate, endDate, type, value, unit: 'day', timezone },
+          base({ timezone }),
+        ),
+      );
+    }
+    add(`getGoalSummary/${type}`, () =>
+      getGoalSummary(WEBSITE_ID, { startDate, endDate, type, value }, base()),
+    );
+    for (const field of BREAKDOWN_FIELDS) {
+      add(`getGoalBreakdown/${type}/${field}`, () =>
+        getGoalBreakdown(WEBSITE_ID, { startDate, endDate, type, value, field }, base()),
+      );
+    }
     for (const model of ['first-click', 'last-click']) {
       add(`getAttribution/${type}/${model}`, () =>
         getAttribution(WEBSITE_ID, { startDate, endDate, model, type, step: value }, base()),

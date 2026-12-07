@@ -40,7 +40,9 @@ Every push and pull request runs `.github/workflows/mysql.yml`:
 `.github/workflows/upstream-sync.yml` runs nightly (and on demand from the Actions tab):
 
 1. Merges upstream `master` into a `upstream-sync/<sha>` branch. A `pnpm-lock.yaml` conflict is
-   resolved by regenerating the lockfile.
+   resolved by regenerating the lockfile. `package.json` is rebuilt from upstream's file plus this
+   fork's own changes (`scripts/mysql/merge-package-json.js`), with `@prisma/adapter-mariadb` kept
+   at upstream's Prisma version; it only conflicts when both sides changed the same key.
 2. Regenerates `db/mysql/schema.prisma` and, if upstream changed the schema, a MySQL migration
    named after upstream's newest PostgreSQL migration.
 3. Runs the full check list above on the branch.
@@ -68,7 +70,7 @@ Every push and pull request runs `.github/workflows/mysql.yml`:
 The issue says which stage failed and links the run.
 
 **Merge conflicts.** Upstream changed lines this fork also changed (usually `src/lib/prisma.ts`,
-`src/lib/db.ts`, `Dockerfile`, `prisma.config.ts` or `package.json`).
+`src/lib/db.ts`, `Dockerfile` or `prisma.config.ts`).
 
 ```bash
 git remote add upstream https://github.com/umami-software/umami.git  # once
