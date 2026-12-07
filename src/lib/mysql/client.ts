@@ -1,6 +1,13 @@
 import type { PrismaMariaDb } from '@prisma/adapter-mariadb';
 import debug from 'debug';
-import { bindMySQLParams, getBooleanAliases, MYSQL_SESSION_SQL, toMySQL } from './dialect';
+import {
+  bindMySQLParams,
+  getBooleanAliases,
+  getIntAliases,
+  MYSQL_SESSION_SQL,
+  splitReturning,
+  toMySQL,
+} from './dialect';
 
 const log = debug('umami:mysql');
 
@@ -59,14 +66,17 @@ const isDecimal = (value: unknown): value is DecimalLike =>
 /**
  * MySQL returns SUM() over integers as DECIMAL, where PostgreSQL returns bigint.
  * Whole DECIMAL values are returned as numbers so API responses keep their shape,
- * and 0/1 predicate columns as booleans.
+ * and 0/1 predicate columns as booleans. Columns cast to int come back as BIGINT
+ * (MySQL has no 32-bit cast), so they are returned as numbers like PostgreSQL's int4.
  */
-function normalizeRow(row: unknown, booleans: Set<string>) {
+function normalizeRow(row: unknown, booleans: Set<string>, ints: Set<string>) {
   if (!row || typeof row !== 'object') return row;
 
   for (const [key, value] of Object.entries(row)) {
     if (booleans.has(key) && (value === 0 || value === 1 || typeof value === 'bigint')) {
       row[key] = Number(value) === 1;
+    } else if (ints.has(key) && typeof value === 'bigint') {
+      row[key] = Number(value);
     } else if (isDecimal(value) && value.isInteger() && Number.isSafeInteger(value.toNumber())) {
       row[key] = value.toNumber();
     }
@@ -76,6 +86,25 @@ function normalizeRow(row: unknown, booleans: Set<string>) {
 }
 
 const RAW_OPERATIONS = ['$queryRawUnsafe', '$executeRawUnsafe'];
+
+/**
+ * Prisma's JSON filters take the path as an array on PostgreSQL and as a JSON path
+ * string on MySQL: { path: ['a', 'b'], equals } -> { path: '$.a.b', equals }.
+ */
+export function toMySQLJsonPaths(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(toMySQLJsonPaths);
+
+  if (!value || Object.getPrototypeOf(value) !== Object.prototype) return value;
+
+  return Object.fromEntries(
+    Object.entries(value).map(([key, v]) => [
+      key,
+      key === 'path' && Array.isArray(v) && v.every(p => typeof p === 'string')
+        ? `$${v.map(p => (/^\d+$/.test(p) ? `[${p}]` : `.${p}`)).join('')}`
+        : toMySQLJsonPaths(v),
+    ]),
+  );
+}
 
 interface ExtendableClient {
   $extends: (extension: any) => unknown;
@@ -96,24 +125,35 @@ export function withMySQLDialect<T extends ExtendableClient>(client: T): T {
     query: {
       async $allOperations({ operation, args, query }) {
         if (!RAW_OPERATIONS.includes(operation)) {
-          return query(args);
+          const where = (args as { where?: unknown })?.where;
+
+          return query(where ? { ...args, where: toMySQLJsonPaths(where) } : args);
         }
 
         const [sql, ...values] = args as [string, ...unknown[]];
-        const translated = toMySQL(sql);
-        const { query: mysqlSql, params } = bindMySQLParams(translated, values);
+        const run = (pgSql: string) => {
+          const { query: mysqlSql, params } = bindMySQLParams(toMySQL(pgSql), values);
 
-        if (process.env.LOG_QUERY) {
-          log('MYSQL QUERY:\n', mysqlSql);
-        }
+          if (process.env.LOG_QUERY) {
+            log('MYSQL QUERY:\n', mysqlSql);
+          }
 
-        const result = await query([mysqlSql, ...params]);
+          return query([mysqlSql, ...params]);
+        };
+
+        // No RETURNING in MySQL: upsert, then read the returned columns back by key.
+        // Another write to the same row in between can show through.
+        const returning = splitReturning(sql);
+        const result = returning
+          ? await run(returning.sql).then(() => run(returning.select))
+          : await run(sql);
 
         if (!Array.isArray(result)) return result;
 
         const booleans = getBooleanAliases(sql);
+        const ints = getIntAliases(sql);
 
-        return result.map(row => normalizeRow(row, booleans));
+        return result.map(row => normalizeRow(row, booleans, ints));
       },
     },
   }) as T;

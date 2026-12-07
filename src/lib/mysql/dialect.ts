@@ -808,6 +808,9 @@ function rewritePercentileCont(sql: string) {
 }
 
 // insert ... on conflict (...) do nothing / do update set a = excluded.a
+// PostgreSQL evaluates every SET expression against the old row; MySQL applies the
+// assignments left to right, so later ones see earlier updates. Assignments that read
+// another assigned column are moved ahead of it.
 function rewriteOnConflict(sql: string) {
   const doNothing = /\bon\s+conflict\s*(\([^)]*\))?\s*do\s+nothing/i;
 
@@ -817,14 +820,216 @@ function rewriteOnConflict(sql: string) {
 
   return sql.replace(
     /\bon\s+conflict\s*(\([^)]*\))?\s*do\s+update\s+set\b([\s\S]*)$/i,
-    (_, _cols, assignments) =>
-      `on duplicate key update${assignments.replace(/\bexcluded\.(\w+)/gi, 'values($1)')}`,
+    (_, _cols, assignments: string) => {
+      const parts = splitTopLevel(assignments, ',').map(part => {
+        const [column, ...rest] = splitTopLevel(part, '=');
+        return { column: column.trim(), expr: rest.join('=') };
+      });
+      // reads the old value of `column`, e.g. `t.count + 1` (excluded.count is the new row)
+      const reads = (expr: string, column: string) =>
+        new RegExp(`(^|[^\\w.]|\\b\\w+\\.)${column}\\b(?!\\s*\\()`, 'i').test(
+          expr.replace(/\bexcluded\.\w+/gi, ''),
+        );
+      const ordered: typeof parts = [];
+
+      while (parts.length) {
+        const next = parts.findIndex(
+          p => !parts.some(other => other !== p && reads(other.expr, p.column)),
+        );
+
+        if (next < 0)
+          throw new Error('MySQL dialect: cannot order the assignments of this upsert.');
+
+        ordered.push(...parts.splice(next, 1));
+      }
+
+      return `on duplicate key update ${ordered
+        .map(
+          ({ column, expr }) =>
+            `${column} = ${expr.trim().replace(/\bexcluded\.(\w+)/gi, 'values($1)')}`,
+        )
+        .join(', ')}`;
+    },
   );
 }
 
+/**
+ * MySQL has no RETURNING. For `insert ... on conflict (keys) do update ... returning
+ * cols`, returns the statement without RETURNING and a PostgreSQL select that reads
+ * the returned columns back by the conflict keys. Returns null for other statements.
+ */
+export function splitReturning(sql: string) {
+  const insert = sql.match(
+    /^\s*insert\s+into\s+(\w+)\s*\(([^)]*)\)\s*values\s*\(([\s\S]*?)\)\s*on\s+conflict\s*\(([^)]*)\)\s*do\s+update\b[\s\S]*?\breturning\s+([\s\S]+?)\s*;?\s*$/i,
+  );
+
+  if (!insert) return null;
+
+  const [, table, columnList, valueList, keyList, returning] = insert;
+  const columns = columnList.split(',').map(c => c.trim());
+  const values = splitTopLevel(valueList, ',').map(v => v.trim());
+  const where = keyList
+    .split(',')
+    .map(key => `${key.trim()} = ${values[columns.indexOf(key.trim())]}`)
+    .join(' and ');
+
+  return {
+    sql: sql.slice(0, sql.search(/\breturning\s+[\s\S]+$/i)),
+    select: `select ${returning} from ${table} where ${where}`,
+  };
+}
+
+// select pg_advisory_xact_lock(<key from $N>) -> lock the session row
+// MySQL has no transaction-scoped named lock (GET_LOCK outlives the transaction on a
+// pooled connection). umami only takes advisory locks keyed by a session id, to
+// serialize claims on that session, so an InnoDB row lock on the session (released
+// at commit) gives the same guarantee. Any other use fails loudly.
+function rewriteAdvisoryLock(sql: string) {
+  return rewrite(sql, /\bselect\s+pg_advisory_xact_lock\s*\(/i, (s, m) => {
+    const open = m.index + m[0].length - 1;
+    const close = matchForward(s, open);
+    const key = s.slice(open + 1, close);
+    const params = key.match(/\$\d+/g) ?? [];
+
+    // ('x' || substr(replace($1, '-', ''), 1, 16))::bit(64)::bigint: a uuid hashed to a bigint
+    if (new Set(params).size !== 1 || !/replace\s*\(\s*\$\d+\s*,\s*'-'/i.test(key)) {
+      throw new Error(
+        'MySQL dialect: pg_advisory_xact_lock() is only supported keyed by a session id.',
+      );
+    }
+
+    return [
+      m.index,
+      close + 1,
+      `select session_id from session where session_id = ${params[0]} for update`,
+    ];
+  });
+}
+
+// Output column names of a CTE, read from its select list (following `select *`
+// into the CTE it selects from).
+function cteColumns(sql: string, name: string): string[] {
+  const def = new RegExp(`\\b${name}\\s+as\\s*\\(`, 'i').exec(sql);
+
+  if (!def) throw new Error(`MySQL dialect: cannot find the columns of "${name}".`);
+
+  const open = def.index + def[0].length - 1;
+  let body = sql
+    .slice(open + 1, matchForward(sql, open))
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // skip a nested WITH to reach the main select
+  for (
+    let m = body.match(/^(with\s+|,\s*)\w+\s+as\s*\(/i);
+    m;
+    m = body.match(/^,\s*\w+\s+as\s*\(/i)
+  ) {
+    body = body.slice(matchForward(body, m[0].length - 1) + 1).trim();
+  }
+
+  const select = body.match(/^select\s+(?:distinct\s+)?/i);
+
+  if (!select) throw new Error(`MySQL dialect: cannot find the columns of "${name}".`);
+
+  const rest = body.slice(select[0].length);
+  const list = splitTopLevel(rest.toLowerCase(), ' from ')[0].length;
+  const items = splitTopLevel(rest.slice(0, list), ',').map(item => item.trim());
+
+  if (items.length === 1 && items[0] === '*') {
+    const from = rest.slice(list).match(/^\s*from\s+(\w+)/i);
+
+    if (!from) throw new Error(`MySQL dialect: cannot find the columns of "${name}".`);
+
+    return cteColumns(sql, from[1]);
+  }
+
+  return items.map(item => item.match(/"?(\w+)"?$/)[1]);
+}
+
+function jsonObjectOf(sql: string, cte: string, alias: string) {
+  return `json_object(${cteColumns(sql, cte)
+    .map(column => `'${column}', ${alias}.${column}`)
+    .join(', ')})`;
+}
+
+// Whole-row JSON over a CTE, which MySQL cannot reference as a value:
+// json_agg(r order by e) from cte r -> json_arrayagg(json_object(...)) from (... order by e) r
+// row_to_json(r) from cte r -> json_object('col', r.col, ...) from cte r
+// json_build_object(...) -> json_object(...)
+function rewriteRowJson(sql: string) {
+  sql = rewrite(sql, /\bjson_agg\s*\(\s*(\w+)\s*(?:\border\s+by\b|\))/i, (s, m) => {
+    const open = s.indexOf('(', m.index);
+    const close = matchForward(s, open);
+    const order = s
+      .slice(open + 1, close)
+      .match(/\border\s+by\s+([\s\S]*)$/i)?.[1]
+      .trim();
+    const from = s.slice(close + 1).match(/^\s*from\s+(\w+)\s+(\w+)\b/i);
+
+    if (!from || from[2] !== m[1]) return null;
+
+    // a LIMIT keeps MySQL from dropping the derived table's ORDER BY
+    const source = order
+      ? `(select * from ${from[1]} ${m[1]} order by ${order} limit 18446744073709551615)`
+      : from[1];
+
+    return [
+      m.index,
+      close + 1 + from[0].length,
+      `json_arrayagg(${jsonObjectOf(s, from[1], m[1])}) from ${source} ${m[1]}`,
+    ];
+  });
+
+  sql = rewrite(sql, /\brow_to_json\s*\(\s*(\w+)\s*\)/i, (s, m) => {
+    const from = s.slice(m.index + m[0].length).match(/^\s*from\s+(\w+)\s+(\w+)\b/i);
+
+    if (!from || from[2] !== m[1]) return null;
+
+    return [m.index, m.index + m[0].length, jsonObjectOf(s, from[1], m[1])];
+  });
+
+  return sql.replace(/\bjson_build_object\s*\(/gi, 'json_object(');
+}
+
+// x = any(string_to_array($1, ',')) -> find_in_set(x, $1); x != all(...) -> not find_in_set(...)
+function rewriteStringToArray(sql: string) {
+  return rewrite(
+    sql,
+    /\s*(=|!=|<>)\s*(any|all)\s*\(\s*string_to_array\s*\(\s*(\$\d+)\s*,\s*','\s*\)\s*\)/i,
+    (s, m) => {
+      const negate = m[1] !== '=';
+
+      if (negate !== (m[2].toLowerCase() === 'all')) return null;
+
+      const start = operandStart(s, m.index);
+
+      return [
+        start,
+        m.index + m[0].length,
+        `${negate ? 'not ' : ''}find_in_set(${s.slice(start, m.index).trim()}, ${m[3]})`,
+      ];
+    },
+  );
+}
+
+// Column names that are reserved words in MySQL but not in PostgreSQL.
+const RESERVED_COLUMNS = ['release'];
+
+// release -> `release`
+function quoteReservedColumns(sql: string) {
+  const pattern = new RegExp(`(?<![\\w.\`"])(${RESERVED_COLUMNS.join('|')})(?![\\w\`"(])`, 'i');
+
+  return rewrite(sql, pattern, (_s, m) => [m.index, m.index + m[0].length, `\`${m[1]}\``]);
+}
+
 const RULES: ((sql: string) => string)[] = [
+  rewriteAdvisoryLock,
+  quoteReservedColumns,
+  rewriteRowJson,
   rewriteAnyAll,
   rewritePostfixCasts,
+  rewriteStringToArray,
   rewriteCastTypes,
   rewriteAtTimeZone,
   rewriteExtract,
@@ -876,6 +1081,13 @@ export function getBooleanAliases(sql: string) {
   }
 
   return aliases;
+}
+
+/** Aliases of columns cast to a 32-bit int, such as `count(*)::int as count`. */
+export function getIntAliases(sql: string) {
+  const pattern = /(?:::int(?:4|eger)?|\bas\s+int(?:4|eger)?\s*\))\s+as\s+"?(\w+)"?/gi;
+
+  return new Set([...sql.matchAll(pattern)].map(match => match[1]));
 }
 
 /** Rewrites a PostgreSQL raw query (with $1 placeholders) for MySQL. */
